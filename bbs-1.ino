@@ -1,12 +1,3 @@
-/*
- * Bytebeat Synthesizer for Arduino Uno / Nano
- * 
- * Подключение:
- * - Пассивный пьезозуммер (через резистор 200 Ом) -> пин D9 и GND
- * - Потенциометр -> крайние выводы на 5V и GND, средний -> A0
- * - Тактовая кнопка -> пин D2 и GND (используется внутренний INPUT_PULLUP)
- */
-
 #include <avr/io.h>
 #include <avr/interrupt.h>
 
