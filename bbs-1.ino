@@ -1,29 +1,31 @@
 const uint8_t PIN_SPEAKER = 9;
 const uint8_t PIN_POT     = A0;
+const uint8_t PIN_LED     = 13; // Встроенный светодиод для индикации банка
 
-// Пины 6 кнопок прямого выбора формул
-const uint8_t MODE_PINS[6] = {2, 3, 4, 5, 6, 7};
-
-// Пины 2 кнопок живых перформанс-эффектов
+const uint8_t MODE_PINS[6]    = {2, 3, 4, 5, 6, 7};
 const uint8_t PIN_BTN_STUTTER = 8;
 const uint8_t PIN_BTN_DOUBLE  = 10;
 
-volatile uint32_t t = 0;            // Основной счётчик сэмплов (8 кГц)
-volatile uint32_t stutterStart = 0; // Точка начала микро-лупа для Stutter
-volatile uint8_t mode = 0;          // Активная формула (0..5)
+volatile uint32_t t = 0;            // Счётчик сэмплов (8 кГц)
+volatile uint32_t stutterStart = 0; // Точка старта лупа для Stutter
+volatile uint8_t bank = 0;          // Текущий банк (0..3)
+volatile uint8_t slot = 0;          // Выбранный пэд в банке (0..5)
 volatile uint16_t potRaw = 512;     // Значение потенциометра (0..1023)
 
-// Флаги активных эффектов (обновляются в loop, читаются в прерывании)
 volatile bool fxStutter = false;
 volatile bool fxDouble  = false;
 
-// Переменные антидребезга для кнопок 1..6
+// Антидребезг для пэдов 1..6
 bool lastModeBtnState[6] = {HIGH, HIGH, HIGH, HIGH, HIGH, HIGH};
 unsigned long lastDebounceTime[6] = {0, 0, 0, 0, 0, 0};
 const unsigned long DEBOUNCE_DELAY = 120;
 
+// Защита от повторного срабатывания комбо 7+8
+bool bankComboLocked = false;
+
 void setup() {
   pinMode(PIN_SPEAKER, OUTPUT);
+  pinMode(PIN_LED, OUTPUT);
 
   for (uint8_t i = 0; i < 6; i++) {
     pinMode(MODE_PINS[i], INPUT_PULLUP);
@@ -38,7 +40,7 @@ void setup() {
   TCCR1B = _BV(WGM12) | _BV(CS10);
   OCR1A = 0;
 
-  // --- Timer2: прерывание ровно ~8000 раз в секунду ---
+  // --- Timer2: прерывание ~8000 раз в секунду ---
   TCCR2A = _BV(WGM21);
   TCCR2B = _BV(CS21) | _BV(CS20);
   OCR2A = 61;
@@ -47,66 +49,73 @@ void setup() {
   sei();
 }
 
-// Прерывание ~8 кГц: генерация звука и эффектов в реальном времени
+// Прерывание ~8 кГц: генерация звука и эффектов
 ISR(TIMER2_COMPA_vect) {
   uint8_t sample = 0;
 
-  // Масштабирование потенциометра под разные параметры
-  uint8_t p16 = (potRaw >> 6) + 1; // 1..16
-  uint8_t p32 = (potRaw >> 5) + 1; // 1..32
+  uint8_t p8   = (potRaw >> 7) + 1; // 1..8
+  uint8_t p16  = (potRaw >> 6) + 1; // 1..16
+  uint8_t p32  = (potRaw >> 5) + 1; // 1..32
+  uint8_t p255 = potRaw >> 2;       // 0..255
 
-  // Если зажата кнопка Stutter, зацикливаем последние 512 сэмплов (~64 мс)
   uint32_t activeT = fxStutter ? (stutterStart + (t & 511)) : t;
+  uint8_t activeMode = (bank * 6) + slot; // Итоговый номер формулы 0..23
 
-  switch (mode) {
-    case 0: // Пэд 1: Классика viznut (мелодичное 8-битное арпеджио)
-      sample = activeT * ((activeT >> p16 | activeT >> 8) & 63 & activeT >> 4);
-      break;
+  switch (activeMode) {
+    // === БАНК 1 (Классика и база) ===
+    case 0:  sample = activeT * ((activeT >> p16 | activeT >> 8) & 63 & activeT >> 4); break;
+    case 1:  sample = activeT * ((activeT >> p16 | activeT >> 8) & 63); break;
+    case 2:  sample = (activeT * 5 & activeT >> 7) | (activeT * 3 & activeT >> p16); break;
+    case 3:  sample = (activeT * (activeT >> 5 | activeT >> 8)) >> (activeT >> p16); break;
+    case 4:  sample = activeT * ((activeT >> 9 | activeT >> 13) & 15) & (activeT >> p16); break;
+    case 5:  sample = ((activeT * (activeT >> 8 | activeT >> 9) & 46 & activeT >> 8)) ^ (activeT & activeT >> p16 | activeT >> 6); break;
 
-    case 1: // Пэд 2: Индустриальный грув (плотный ритм)
-      sample = activeT * ((activeT >> p16 | activeT >> 8) & 63);
-      break;
+    // === БАНК 2 (Техно, глитч и демосцена) ===
+    case 6:  sample = (activeT >> 6 | activeT | activeT >> (activeT >> p16)) * 10 + ((activeT >> 11) & 7); break;
+    case 7:  sample = (activeT * ((activeT >> 9 | activeT >> 13) & p32 & activeT >> 6)); break;
+    case 8:  sample = ((activeT * 9) & (activeT >> 4)) | ((activeT * 5) & (activeT >> p16)) | ((activeT * 3) & (activeT / 1024)); break;
+    case 9:  sample = (activeT | (activeT >> p16 | activeT >> 7)) * activeT & (activeT >> 11 | activeT >> 9); break;
+    case 10: sample = ((activeT ^ (activeT >> p16)) * (activeT >> 7)) & p255; break;
+    case 11: sample = (activeT >> p16) * (activeT >> 4) | (activeT >> 5); break;
 
-    case 2: // Пэд 3: Космический бас и перекаты
-      sample = (activeT * 5 & activeT >> 7) | (activeT * 3 & activeT >> p16);
-      break;
+    // === БАНК 3 (Чиптюн, кислота и рейв) ===
+    case 12: sample = activeT * (42 & activeT >> p16); break;
+    case 13: sample = (activeT * ((activeT >> 9 | activeT >> 13) & 25 & activeT >> p16)); break;
+    case 14: sample = ((activeT >> p8) * (activeT >> 9)) ^ (activeT >> 4); break;
+    case 15: sample = (activeT * ((activeT >> 3 | activeT >> p16) & 63)) & (activeT >> 4); break;
+    case 16: sample = ((activeT * (activeT >> 8 | activeT >> 9) & 46 & activeT >> p16)) ^ (activeT & activeT >> 13 | activeT >> 6); break;
+    case 17: sample = ((activeT * 3) & (activeT >> p8)) + ((activeT * 5) & (activeT >> 7)) + ((activeT * 7) & (activeT >> 8)); break;
 
-    case 3: // Пэд 4: Ретро-аркада / 8-битный транс
-      sample = (activeT * (activeT >> 5 | activeT >> 8)) >> (activeT >> p16);
-      break;
-
-    case 4: // Пэд 5: Сигналы узла связи / телеметрия
-      sample = activeT * ((activeT >> 9 | activeT >> 13) & 15) & (activeT >> p16);
-      break;
-
-    case 5: // Пэд 6: Жёсткий техно-бас / IDM-глитч
-      sample = (activeT * ((activeT >> 9 | activeT >> 13) & p32 & activeT >> 6));
-      break;
+    // === БАНК 4 (Эксперименты, фракталы и нойз) ===
+    case 18: sample = ((activeT >> 4) * (activeT >> p16)) ^ ((activeT >> 5) * (activeT >> 8)); break;
+    case 19: sample = ((activeT * p8) & (activeT >> 6)) | ((activeT * 3) & (activeT >> 8)) ^ (activeT >> 9); break;
+    case 20: sample = activeT & (activeT >> p16); break;
+    case 21: sample = (activeT * (activeT >> p16 | activeT >> 11)) & 255; break;
+    case 22: sample = ((activeT >> 5 | activeT << 4) + (activeT >> p16)) ^ (activeT >> 3); break;
+    case 23: sample = ((activeT * (activeT >> p16)) ^ (activeT >> 4)) | (activeT >> 8); break;
   }
 
   OCR1A = sample;
-
-  // Если зажата кнопка 2x Speed — время бежит вдвое быстрее (октава вверх)
   t += fxDouble ? 2 : 1;
 }
 
 void loop() {
-  // 1. Сглаженное чтение потенциометра (атомарное обновление)
+  // 1. Сглаженное чтение потенциометра
   uint16_t currentPot = analogRead(PIN_POT);
   uint16_t smoothed = (potRaw * 3 + currentPot) >> 2;
   noInterrupts();
   potRaw = smoothed;
   interrupts();
 
-  // 2. Опрос 6 кнопок прямого выбора формул
+  // 2. Опрос 6 пэдов выбора формулы в текущем банке
   for (uint8_t i = 0; i < 6; i++) {
     bool reading = digitalRead(MODE_PINS[i]);
 
     if (reading == LOW && lastModeBtnState[i] == HIGH) {
       if ((millis() - lastDebounceTime[i]) > DEBOUNCE_DELAY) {
         noInterrupts();
-        mode = i;
-        t = 0; // Старт новой формулы с начала такта
+        slot = i;
+        t = 0;
         interrupts();
         lastDebounceTime[i] = millis();
       }
@@ -114,17 +123,44 @@ void loop() {
     lastModeBtnState[i] = reading;
   }
 
-  // 3. Опрос перформанс-кнопок (работают мгновенно, пока удерживаешь)
+  // 3. Опрос кнопок эффектов (7 и 8) и их комбинации для смены банка
   bool stutterPressed = (digitalRead(PIN_BTN_STUTTER) == LOW);
-  if (stutterPressed && !fxStutter) {
-    // Фиксируем момент нажатия, чтобы зациклить текущий кусок ритма
-    noInterrupts();
-    stutterStart = t;
-    fxStutter = true;
-    interrupts();
-  } else if (!stutterPressed && fxStutter) {
-    fxStutter = false;
+  bool doublePressed  = (digitalRead(PIN_BTN_DOUBLE) == LOW);
+
+  // Если нажаты обе кнопки (7 + 8) одновременно -> переключаем банк (0..3)
+  if (stutterPressed && doublePressed) {
+    if (!bankComboLocked) {
+      noInterrupts();
+      bank = (bank + 1) % 4;
+      t = 0;
+      fxStutter = false;
+      fxDouble = false;
+      interrupts();
+      bankComboLocked = true;
+    }
+  } else {
+    // Разблокируем комбо, когда обе кнопки отпущены
+    if (!stutterPressed && !doublePressed) {
+      bankComboLocked = false;
+    }
+
+    // Обычная работа эффекта Stutter (Кнопка 7)
+    if (stutterPressed && !fxStutter && !bankComboLocked) {
+      noInterrupts();
+      stutterStart = t;
+      fxStutter = true;
+      interrupts();
+    } else if (!stutterPressed && fxStutter) {
+      fxStutter = false;
+    }
+
+    // Обычная работа эффекта 2x Speed (Кнопка 8)
+    fxDouble = (doublePressed && !bankComboLocked);
   }
 
-  fxDouble = (digitalRead(PIN_BTN_DOUBLE) == LOW);
+  // 4. Неблокирующая индикация номера банка светодиодом D13 (1..4 коротких вспышки)
+  unsigned long cycle = millis() % 1600;
+  uint8_t blinkIndex = cycle / 220;
+  bool ledOn = (blinkIndex <= bank) && ((cycle % 220) < 90);
+  digitalWrite(PIN_LED, ledOn ? HIGH : LOW);
 }
