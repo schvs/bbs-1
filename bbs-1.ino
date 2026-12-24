@@ -1,26 +1,30 @@
-const uint8_t PIN_SPEAKER = 9;
-const uint8_t PIN_POT     = A0;
-const uint8_t PIN_LED     = 13; // Встроенный светодиод для индикации банка
+// === КАЛИБРОВОЧНЫЕ НАСТРОЙКИ ===
+const uint8_t  SAMPLE_RATE_OCR = 61;   // Частота дискретизации: 61 (~8 кГц, стандарт), 44 (~11 кГц, выше/быстрее), 77 (~6.4 кГц, ниже/жирнее)
+const uint16_t STUTTER_MASK    = 511;  // Длина петли эффекта Stutter в сэмплах (только степени двойки минус 1: 127, 255, 511, 1023, 2047)
+const uint8_t  PITCH_SHIFT_X   = 2;    // Множитель скорости для кнопки 2x Speed (2 = октава вверх, 3 или 4 = выше)
+const uint8_t  POT_MIN_SHIFT   = 1;    // Минимальный сдвиг для крутилки p16 (увеличьте до 2..3, если в крайнем положении тишина)
+const uint8_t  POT_SMOOTH      = 2;    // Сглаживание потенциометра (2 = плавно, 3 = максимально стабильно без шума)
+const unsigned long DEBOUNCE_DELAY = 120; // Защита от дребезга кнопок в мс (увеличьте до 180, если кнопки срабатывают дважды)
 
+// === ПИНЫ ПОДКЛЮЧЕНИЯ ===
+const uint8_t PIN_SPEAKER     = 9;
+const uint8_t PIN_POT         = A0;
+const uint8_t PIN_LED         = 13;    // Встроенный светодиод для индикации текущего банка
 const uint8_t MODE_PINS[6]    = {2, 3, 4, 5, 6, 7};
 const uint8_t PIN_BTN_STUTTER = 8;
 const uint8_t PIN_BTN_DOUBLE  = 10;
 
-volatile uint32_t t = 0;            // Счётчик сэмплов (8 кГц)
-volatile uint32_t stutterStart = 0; // Точка старта лупа для Stutter
-volatile uint8_t bank = 0;          // Текущий банк (0..3)
-volatile uint8_t slot = 0;          // Выбранный пэд в банке (0..5)
-volatile uint16_t potRaw = 512;     // Значение потенциометра (0..1023)
+volatile uint32_t t = 0;               // Счётчик сэмплов
+volatile uint32_t stutterStart = 0;    // Точка старта лупа для Stutter
+volatile uint8_t  bank = 0;            // Текущий банк (0..3)
+volatile uint8_t  slot = 0;            // Выбранный пэд в банке (0..5)
+volatile uint16_t potRaw = 512;        // Значение потенциометра (0..1023)
 
 volatile bool fxStutter = false;
 volatile bool fxDouble  = false;
 
-// Антидребезг для пэдов 1..6
 bool lastModeBtnState[6] = {HIGH, HIGH, HIGH, HIGH, HIGH, HIGH};
 unsigned long lastDebounceTime[6] = {0, 0, 0, 0, 0, 0};
-const unsigned long DEBOUNCE_DELAY = 120;
-
-// Защита от повторного срабатывания комбо 7+8
 bool bankComboLocked = false;
 
 void setup() {
@@ -40,26 +44,25 @@ void setup() {
   TCCR1B = _BV(WGM12) | _BV(CS10);
   OCR1A = 0;
 
-  // --- Timer2: прерывание ~8000 раз в секунду ---
+  // --- Timer2: прерывание генерации звука ---
   TCCR2A = _BV(WGM21);
   TCCR2B = _BV(CS21) | _BV(CS20);
-  OCR2A = 61;
+  OCR2A = SAMPLE_RATE_OCR;
   TIMSK2 = _BV(OCIE2A);
 
   sei();
 }
 
-// Прерывание ~8 кГц: генерация звука и эффектов
 ISR(TIMER2_COMPA_vect) {
   uint8_t sample = 0;
 
-  uint8_t p8   = (potRaw >> 7) + 1; // 1..8
-  uint8_t p16  = (potRaw >> 6) + 1; // 1..16
-  uint8_t p32  = (potRaw >> 5) + 1; // 1..32
-  uint8_t p255 = potRaw >> 2;       // 0..255
+  uint8_t p8   = (potRaw >> 7) + POT_MIN_SHIFT; // ~1..8
+  uint8_t p16  = (potRaw >> 6) + POT_MIN_SHIFT; // ~1..16
+  uint8_t p32  = (potRaw >> 5) + POT_MIN_SHIFT; // ~1..32
+  uint8_t p255 = potRaw >> 2;                   // 0..255
 
-  uint32_t activeT = fxStutter ? (stutterStart + (t & 511)) : t;
-  uint8_t activeMode = (bank * 6) + slot; // Итоговый номер формулы 0..23
+  uint32_t activeT = fxStutter ? (stutterStart + (t & STUTTER_MASK)) : t;
+  uint8_t activeMode = (bank * 6) + slot;
 
   switch (activeMode) {
     // === БАНК 1 (Классика и база) ===
@@ -96,13 +99,14 @@ ISR(TIMER2_COMPA_vect) {
   }
 
   OCR1A = sample;
-  t += fxDouble ? 2 : 1;
+  t += fxDouble ? PITCH_SHIFT_X : 1;
 }
 
 void loop() {
-  // 1. Сглаженное чтение потенциометра
+  // 1. Сглаженное чтение потенциометра с настройкой POT_SMOOTH
   uint16_t currentPot = analogRead(PIN_POT);
-  uint16_t smoothed = (potRaw * 3 + currentPot) >> 2;
+  uint16_t weight = (1 << POT_SMOOTH) - 1;
+  uint16_t smoothed = (potRaw * weight + currentPot) >> POT_SMOOTH;
   noInterrupts();
   potRaw = smoothed;
   interrupts();
@@ -123,11 +127,10 @@ void loop() {
     lastModeBtnState[i] = reading;
   }
 
-  // 3. Опрос кнопок эффектов (7 и 8) и их комбинации для смены банка
+  // 3. Опрос кнопок эффектов (7 и 8) и смена банка (7 + 8)
   bool stutterPressed = (digitalRead(PIN_BTN_STUTTER) == LOW);
   bool doublePressed  = (digitalRead(PIN_BTN_DOUBLE) == LOW);
 
-  // Если нажаты обе кнопки (7 + 8) одновременно -> переключаем банк (0..3)
   if (stutterPressed && doublePressed) {
     if (!bankComboLocked) {
       noInterrupts();
@@ -139,12 +142,10 @@ void loop() {
       bankComboLocked = true;
     }
   } else {
-    // Разблокируем комбо, когда обе кнопки отпущены
     if (!stutterPressed && !doublePressed) {
       bankComboLocked = false;
     }
 
-    // Обычная работа эффекта Stutter (Кнопка 7)
     if (stutterPressed && !fxStutter && !bankComboLocked) {
       noInterrupts();
       stutterStart = t;
@@ -154,11 +155,10 @@ void loop() {
       fxStutter = false;
     }
 
-    // Обычная работа эффекта 2x Speed (Кнопка 8)
     fxDouble = (doublePressed && !bankComboLocked);
   }
 
-  // 4. Неблокирующая индикация номера банка светодиодом D13 (1..4 коротких вспышки)
+  // 4. Индикация номера банка светодиодом D13 (1..4 коротких вспышки)
   unsigned long cycle = millis() % 1600;
   uint8_t blinkIndex = cycle / 220;
   bool ledOn = (blinkIndex <= bank) && ((cycle % 220) < 90);
